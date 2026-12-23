@@ -1,5 +1,5 @@
 streamlit
-pyodbc
+psycopg2-binary
 pandas
 google-genai
 python-dotenv
