@@ -1,7 +1,7 @@
 import os
 import urllib.parse
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -13,14 +13,11 @@ st.set_page_config(
     layout="wide"
 )
 
-STRING_CONEXAO = (
-    f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-    f"SERVER={os.getenv('SQL_SERVER')};"
-    f"DATABASE={os.getenv('SQL_DATABASE')};"
-    f"UID={os.getenv('SQL_UID')};"
-    f"PWD={{{os.getenv('SQL_PWD')}}};"
-    "TrustServerCertificate=yes;"
-)
+def obter_conexao():
+    database_url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
+    return psycopg2.connect(database_url)
 
 def formatar_kz(valor: float) -> str:
     if pd.isna(valor):
@@ -28,11 +25,11 @@ def formatar_kz(valor: float) -> str:
     return f"{float(valor):,.2f} Kz".replace(",", "X").replace(".", ",").replace("X", ".")
 
 def consultar_df(sql: str, params: tuple = ()) -> pd.DataFrame:
-    with pyodbc.connect(STRING_CONEXAO) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(sql, conn, params=params)
 
 st.title("📊 Painel de Indicadores — Hortifrúti")
-st.caption(f"Base ativa: **{os.getenv('SQL_DATABASE')}** • Valores em Kwanzas (Kz / AOA)")
+st.caption("Base ativa: **Supabase (PostgreSQL)** • Valores em Kwanzas (Kz / AOA)")
 
 # Filtro de dias para considerar um cliente inativo
 with st.sidebar:
@@ -51,13 +48,17 @@ try:
     # 1. KPIs Principais
     df_kpis = consultar_df("""
         SELECT
-            COALESCE(SUM(CASE WHEN CAST(v.data_venda AS date) = CAST(GETDATE() AS date) THEN iv.total ELSE 0 END), 0) AS vendas_hoje,
-            COALESCE(SUM(CASE WHEN MONTH(v.data_venda) = MONTH(GETDATE()) AND YEAR(v.data_venda) = YEAR(GETDATE()) THEN iv.total ELSE 0 END), 0) AS vendas_mes,
-            COUNT(DISTINCT CASE WHEN MONTH(v.data_venda) = MONTH(GETDATE()) AND YEAR(v.data_venda) = YEAR(GETDATE()) THEN v.id END) AS num_vendas_mes,
+            COALESCE(SUM(CASE WHEN v.data_venda::date = CURRENT_DATE THEN iv.total ELSE 0 END), 0) AS vendas_hoje,
+            COALESCE(SUM(CASE WHEN EXTRACT(MONTH FROM v.data_venda) = EXTRACT(MONTH FROM CURRENT_DATE)
+                               AND EXTRACT(YEAR FROM v.data_venda) = EXTRACT(YEAR FROM CURRENT_DATE)
+                              THEN iv.total ELSE 0 END), 0) AS vendas_mes,
+            COUNT(DISTINCT CASE WHEN EXTRACT(MONTH FROM v.data_venda) = EXTRACT(MONTH FROM CURRENT_DATE)
+                                 AND EXTRACT(YEAR FROM v.data_venda) = EXTRACT(YEAR FROM CURRENT_DATE)
+                                THEN v.id END) AS num_vendas_mes,
             COALESCE(SUM(iv.total), 0) AS faturamento_total,
             COUNT(DISTINCT v.id) AS total_vendas
-        FROM dbo.Vendas v
-        LEFT JOIN dbo.ItensVenda iv ON iv.venda_id = v.id
+        FROM vendas v
+        LEFT JOIN itensvenda iv ON iv.venda_id = v.id
     """)
 
     vendas_hoje = float(df_kpis.loc[0, "vendas_hoje"] or 0)
@@ -78,7 +79,7 @@ try:
         SELECT
             COALESCE(SUM(iv.total), 0) AS receita,
             COALESCE(SUM(iv.quantidade * iv.custo_unitario), 0) AS custo_total
-        FROM dbo.ItensVenda iv
+        FROM itensvenda iv
     """)
     receita_total = float(df_lucro.loc[0, "receita"] or 0)
     custo_total = float(df_lucro.loc[0, "custo_total"] or 0)
@@ -99,10 +100,10 @@ try:
         st.subheader("📈 Evolução de Vendas (por dia)")
         df_dias = consultar_df("""
             SELECT
-                CONVERT(varchar(10), v.data_venda, 120) AS Data,
-                SUM(iv.total) AS Total_Kz
-            FROM dbo.Vendas v
-            INNER JOIN dbo.ItensVenda iv ON iv.venda_id = v.id
+                TO_CHAR(v.data_venda, 'YYYY-MM-DD') AS "Data",
+                SUM(iv.total) AS "Total_Kz"
+            FROM vendas v
+            INNER JOIN itensvenda iv ON iv.venda_id = v.id
             GROUP BY v.data_venda
             ORDER BY v.data_venda
         """)
@@ -115,12 +116,12 @@ try:
         st.subheader("🧺 Vendas por Categoria")
         df_cat = consultar_df("""
             SELECT
-                COALESCE(p.categoria, 'Sem categoria') AS Categoria,
-                SUM(iv.total) AS Total_Kz
-            FROM dbo.ItensVenda iv
-            INNER JOIN dbo.Produtos p ON p.id = iv.produto_id
+                COALESCE(p.categoria, 'Sem categoria') AS "Categoria",
+                SUM(iv.total) AS "Total_Kz"
+            FROM itensvenda iv
+            INNER JOIN produtos p ON p.id = iv.produto_id
             GROUP BY p.categoria
-            ORDER BY Total_Kz DESC
+            ORDER BY "Total_Kz" DESC
         """)
         if df_cat.empty:
             st.info("Sem dados por categoria.")
@@ -135,14 +136,15 @@ try:
     with col_prod:
         st.subheader("🏆 Top 5 Produtos (em Faturamento)")
         df_top_prod = consultar_df("""
-            SELECT TOP 5
-                p.nome AS Produto,
-                SUM(iv.quantidade) AS Qtd_Vendida,
-                SUM(iv.total) AS Total_Kz
-            FROM dbo.ItensVenda iv
-            INNER JOIN dbo.Produtos p ON p.id = iv.produto_id
+            SELECT
+                p.nome AS "Produto",
+                SUM(iv.quantidade) AS "Qtd_Vendida",
+                SUM(iv.total) AS "Total_Kz"
+            FROM itensvenda iv
+            INNER JOIN produtos p ON p.id = iv.produto_id
             GROUP BY p.nome
-            ORDER BY Total_Kz DESC
+            ORDER BY "Total_Kz" DESC
+            LIMIT 5
         """)
         if df_top_prod.empty:
             st.info("Sem vendas de produtos ainda.")
@@ -153,15 +155,16 @@ try:
     with col_cli:
         st.subheader("⭐ Top 5 Clientes")
         df_top_cli = consultar_df("""
-            SELECT TOP 5
-                c.nome AS Cliente,
-                COUNT(DISTINCT v.id) AS Pedidos,
-                SUM(iv.total) AS Total_Gasto_Kz
-            FROM dbo.Clientes c
-            INNER JOIN dbo.Vendas v ON v.cliente_id = c.id
-            INNER JOIN dbo.ItensVenda iv ON iv.venda_id = v.id
+            SELECT
+                c.nome AS "Cliente",
+                COUNT(DISTINCT v.id) AS "Pedidos",
+                SUM(iv.total) AS "Total_Gasto_Kz"
+            FROM clientes c
+            INNER JOIN vendas v ON v.cliente_id = c.id
+            INNER JOIN itensvenda iv ON iv.venda_id = v.id
             GROUP BY c.nome
-            ORDER BY Total_Gasto_Kz DESC
+            ORDER BY "Total_Gasto_Kz" DESC
+            LIMIT 5
         """)
         if df_top_cli.empty:
             st.info("Sem compras de clientes ainda.")
@@ -173,20 +176,20 @@ try:
 
     # 4. Clientes Inativos (para reativação via WhatsApp)
     st.subheader(f"💤 Clientes Inativos (sem compras há mais de {dias_inatividade} dias ou nunca compraram)")
-    df_inativos = consultar_df(f"""
+    df_inativos = consultar_df("""
         SELECT
             c.id,
-            c.nome AS Cliente,
-            c.telefone AS Telefone,
-            c.endereco AS Endereco,
-            MAX(v.data_venda) AS Ultima_Compra,
-            DATEDIFF(day, MAX(v.data_venda), CAST(GETDATE() AS date)) AS Dias_Sem_Comprar
-        FROM dbo.Clientes c
-        LEFT JOIN dbo.Vendas v ON v.cliente_id = c.id
+            c.nome AS "Cliente",
+            c.telefone AS "Telefone",
+            c.endereco AS "Endereco",
+            MAX(v.data_venda) AS "Ultima_Compra",
+            (CURRENT_DATE - MAX(v.data_venda)) AS "Dias_Sem_Comprar"
+        FROM clientes c
+        LEFT JOIN vendas v ON v.cliente_id = c.id
         GROUP BY c.id, c.nome, c.telefone, c.endereco
         HAVING MAX(v.data_venda) IS NULL
-            OR DATEDIFF(day, MAX(v.data_venda), CAST(GETDATE() AS date)) >= ?
-        ORDER BY Ultima_Compra ASC
+            OR (CURRENT_DATE - MAX(v.data_venda)) >= %s
+        ORDER BY "Ultima_Compra" ASC NULLS FIRST
     """, params=(dias_inatividade,))
 
     if df_inativos.empty:
