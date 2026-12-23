@@ -2,7 +2,7 @@ import io
 import os
 import re
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
@@ -18,14 +18,9 @@ st.set_page_config(
     layout="wide"
 )
 
-STRING_CONEXAO = (
-    f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-    f"SERVER={os.getenv('SQL_SERVER')};"
-    f"DATABASE={os.getenv('SQL_DATABASE')};"
-    f"UID={os.getenv('SQL_UID')};"
-    f"PWD={{{os.getenv('SQL_PWD')}}};"
-    "TrustServerCertificate=yes;"
-)
+def get_connection():
+    url = os.getenv("DATABASE_URL") or st.secrets["DATABASE_URL"]
+    return psycopg2.connect(url)
 
 def gerar_excel_bytes(df: pd.DataFrame) -> bytes:
     """Converte um DataFrame para ficheiro Excel (.xlsx) em memória."""
@@ -104,7 +99,7 @@ def consultar_banco(sql_query: str) -> str:
             return f"Erro de segurança: o comando '{comando}' não é permitido."
 
     try:
-        conexao = pyodbc.connect(STRING_CONEXAO)
+        conexao = get_connection()
         cursor = conexao.cursor()
         cursor.execute(query_limpa)
         colunas = [column[0] for column in cursor.description]
@@ -132,7 +127,7 @@ def consultar_banco(sql_query: str) -> str:
 def listar_tabelas_e_colunas() -> str:
     """Lista todas as tabelas e colunas disponíveis no banco de dados atual."""
     try:
-        conexao = pyodbc.connect(STRING_CONEXAO)
+        conexao = get_connection()
         cursor = conexao.cursor()
         query = """
             SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
