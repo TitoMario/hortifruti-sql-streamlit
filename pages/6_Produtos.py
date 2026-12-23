@@ -1,7 +1,7 @@
 import os
 from datetime import date
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -15,17 +15,11 @@ st.set_page_config(
 
 UNIDADES_VALIDAS = ["Kg", "Saco", "Caixa", "Kit", "Unidade", "Lote"]
 
-def obter_string_conexao() -> str:
-    uid = os.getenv("SQL_WRITE_UID") or os.getenv("SQL_UID")
-    pwd = os.getenv("SQL_WRITE_PWD") or os.getenv("SQL_PWD")
-    return (
-        f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-        f"SERVER={os.getenv('SQL_SERVER')};"
-        f"DATABASE={os.getenv('SQL_DATABASE')};"
-        f"UID={uid};"
-        f"PWD={{{pwd}}};"
-        "TrustServerCertificate=yes;"
-    )
+def obter_conexao():
+    database_url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
+    return psycopg2.connect(database_url)
 
 def formatar_kz(valor: float) -> str:
     if pd.isna(valor):
@@ -33,11 +27,11 @@ def formatar_kz(valor: float) -> str:
     return f"{float(valor):,.2f} Kz".replace(",", "X").replace(".", ",").replace("X", ".")
 
 def carregar_produtos() -> pd.DataFrame:
-    with pyodbc.connect(obter_string_conexao()) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(
             """
             SELECT id, nome, categoria, unidade, preco_atual, custo_unitario, stock_atual, stock_minimo
-            FROM dbo.Produtos
+            FROM produtos
             ORDER BY categoria, nome
             """,
             conn
@@ -52,35 +46,35 @@ def adicionar_produto(
     stock_inicial: int,
     stock_minimo: int
 ):
-    with pyodbc.connect(obter_string_conexao()) as conn:
-        cursor = conn.cursor()
+    with obter_conexao() as conn:
         try:
-            cursor.execute(
-                """
-                INSERT INTO dbo.Produtos (nome, categoria, unidade, preco_atual, custo_unitario, stock_atual, stock_minimo)
-                OUTPUT INSERTED.id
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    nome.strip(),
-                    categoria.strip(),
-                    unidade,
-                    float(preco_atual),
-                    float(custo_unitario),
-                    int(stock_inicial),
-                    int(stock_minimo)
-                )
-            )
-            novo_id = int(cursor.fetchone()[0])
-
-            if stock_inicial > 0:
+            with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    INSERT INTO dbo.MovimentacoesStock (produto_id, tipo, quantidade, motivo, data_movimento)
-                    VALUES (?, N'Entrada', ?, N'Stock inicial (novo produto)', ?)
+                    INSERT INTO produtos (nome, categoria, unidade, preco_atual, custo_unitario, stock_atual, stock_minimo)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (novo_id, int(stock_inicial), date.today())
+                    (
+                        nome.strip(),
+                        categoria.strip(),
+                        unidade,
+                        float(preco_atual),
+                        float(custo_unitario),
+                        int(stock_inicial),
+                        int(stock_minimo)
+                    )
                 )
+                novo_id = int(cursor.fetchone()[0])
+
+                if stock_inicial > 0:
+                    cursor.execute(
+                        """
+                        INSERT INTO movimentacoesstock (produto_id, tipo, quantidade, motivo, data_movimento)
+                        VALUES (%s, 'Entrada', %s, 'Stock inicial (novo produto)', %s)
+                        """,
+                        (novo_id, int(stock_inicial), date.today())
+                    )
             conn.commit()
             return novo_id
         except Exception:
@@ -96,38 +90,38 @@ def atualizar_produto(
     custo_unitario: float,
     stock_minimo: int
 ):
-    with pyodbc.connect(obter_string_conexao()) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            UPDATE dbo.Produtos
-            SET nome = ?,
-                categoria = ?,
-                unidade = ?,
-                preco_atual = ?,
-                custo_unitario = ?,
-                stock_minimo = ?
-            WHERE id = ?
-            """,
-            (
-                nome.strip(),
-                categoria.strip(),
-                unidade,
-                float(preco_atual),
-                float(custo_unitario),
-                int(stock_minimo),
-                int(produto_id)
+    with obter_conexao() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE produtos
+                SET nome = %s,
+                    categoria = %s,
+                    unidade = %s,
+                    preco_atual = %s,
+                    custo_unitario = %s,
+                    stock_minimo = %s
+                WHERE id = %s
+                """,
+                (
+                    nome.strip(),
+                    categoria.strip(),
+                    unidade,
+                    float(preco_atual),
+                    float(custo_unitario),
+                    int(stock_minimo),
+                    int(produto_id)
+                )
             )
-        )
         conn.commit()
 
 st.title("🏷️ Gestão de Produtos e Preços")
-st.caption(f"Base ativa: **{os.getenv('SQL_DATABASE')}** • Atualize preços, custos, unidades e cadastre novos produtos em Kz")
+st.caption("Base ativa: **Supabase (PostgreSQL)** • Atualize preços, custos, unidades e cadastre novos produtos em Kz")
 
 try:
     df_prod = carregar_produtos()
 except Exception as e:
-    st.error(f"Erro ao ligar à base de dados (já executaste os ALTER TABLE de 'unidade' e 'custo_unitario' no SSMS?): {e}")
+    st.error(f"Erro ao ligar à base de dados: {e}")
     st.stop()
 
 aba_lista, aba_novo, aba_editar = st.tabs([
@@ -212,46 +206,3 @@ with aba_editar:
 
         with st.form("form_editar_produto"):
             col_a, col_b = st.columns(2)
-            with col_a:
-                edit_nome = st.text_input("Nome do produto:", value=str(reg["nome"]))
-                edit_cat = st.text_input("Categoria:", value=str(reg["categoria"] or ""))
-                idx_un = UNIDADES_VALIDAS.index(reg["unidade"]) if reg["unidade"] in UNIDADES_VALIDAS else 0
-                edit_unidade = st.selectbox("Unidade de venda:", UNIDADES_VALIDAS, index=idx_un)
-            with col_b:
-                edit_preco = st.number_input(
-                    "Novo preço atual (Kz):",
-                    min_value=0.0,
-                    value=float(reg["preco_atual"]),
-                    step=100.0
-                )
-                edit_custo = st.number_input(
-                    "Custo unitário (Kz):",
-                    min_value=0.0,
-                    value=float(reg["custo_unitario"]),
-                    step=100.0
-                )
-                edit_min = st.number_input(
-                    "Stock mínimo:",
-                    min_value=0,
-                    value=int(reg["stock_minimo"]),
-                    step=1
-                )
-
-            if st.form_submit_button("💾 Guardar Alterações", type="primary"):
-                if not edit_nome.strip():
-                    st.warning("O nome do produto não pode ficar vazio.")
-                else:
-                    try:
-                        atualizar_produto(
-                            produto_id=int(reg["id"]),
-                            nome=edit_nome,
-                            categoria=edit_cat,
-                            unidade=edit_unidade,
-                            preco_atual=edit_preco,
-                            custo_unitario=edit_custo,
-                            stock_minimo=edit_min
-                        )
-                        st.success(f"Produto **#{int(reg['id'])} — {edit_nome} [{edit_unidade}]** atualizado com sucesso!")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Erro ao atualizar produto: {e}")
