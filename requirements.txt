@@ -2,3 +2,4 @@ streamlit
 pyodbc
 pandas
 google-genai
+python-dotenv
