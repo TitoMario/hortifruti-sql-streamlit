@@ -2,7 +2,7 @@ import os
 import re
 import json
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
@@ -15,21 +15,15 @@ st.set_page_config(
     layout="wide"
 )
 
-def obter_string_conexao_escrita() -> str:
-    uid = os.getenv("SQL_WRITE_UID") or os.getenv("SQL_UID")
-    pwd = os.getenv("SQL_WRITE_PWD") or os.getenv("SQL_PWD")
-    return (
-        f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-        f"SERVER={os.getenv('SQL_SERVER')};"
-        f"DATABASE={os.getenv('SQL_DATABASE')};"
-        f"UID={uid};"
-        f"PWD={{{pwd}}};"
-        "TrustServerCertificate=yes;"
-    )
+def obter_conexao():
+    database_url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
+    return psycopg2.connect(database_url)
 
 def listar_clientes_feedback() -> pd.DataFrame:
-    with pyodbc.connect(obter_string_conexao_escrita()) as conn:
-        return pd.read_sql("SELECT id, nome FROM dbo.Clientes ORDER BY nome", conn)
+    with obter_conexao() as conn:
+        return pd.read_sql("SELECT id, nome FROM clientes ORDER BY nome", conn)
 
 def guardar_feedback(
     cliente_id: int | None,
@@ -38,40 +32,41 @@ def guardar_feedback(
     sentimento: str,
     pontuacao: float | None = None
 ):
-    with pyodbc.connect(obter_string_conexao_escrita()) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO dbo.FeedbacksClientes (cliente_id, origem, mensagem, sentimento, pontuacao)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (cliente_id, origem, mensagem.strip(), sentimento, pontuacao)
-        )
+    with obter_conexao() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO feedbacksclientes (cliente_id, origem, mensagem, sentimento, pontuacao, data_registo)
+                VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                """,
+                (cliente_id, origem, mensagem.strip(), sentimento, pontuacao)
+            )
         conn.commit()
 
 def carregar_feedbacks_recentes() -> pd.DataFrame:
-    with pyodbc.connect(obter_string_conexao_escrita()) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(
             """
-            SELECT TOP 50
-                f.id AS ID,
-                f.data_registo AS Data,
-                COALESCE(c.nome, '(Sem cliente)') AS Cliente,
-                f.origem AS Origem,
-                f.sentimento AS Sentimento,
-                f.pontuacao AS Pontuacao,
-                f.mensagem AS Mensagem
-            FROM dbo.FeedbacksClientes f
-            LEFT JOIN dbo.Clientes c ON c.id = f.cliente_id
+            SELECT
+                f.id AS "ID",
+                f.data_registo AS "Data",
+                COALESCE(c.nome, '(Sem cliente)') AS "Cliente",
+                f.origem AS "Origem",
+                f.sentimento AS "Sentimento",
+                f.pontuacao AS "Pontuacao",
+                f.mensagem AS "Mensagem"
+            FROM feedbacksclientes f
+            LEFT JOIN clientes c ON c.id = f.cliente_id
             ORDER BY f.data_registo DESC, f.id DESC
+            LIMIT 50
             """,
             conn
         )
 
 def analisar_sentimento_ia(texto: str) -> dict:
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
     if not api_key:
-        raise ValueError("Chave GEMINI_API_KEY não encontrada no ficheiro .env.")
+        raise ValueError("Chave GEMINI_API_KEY não encontrada no .env nem nos Segredos.")
 
     client = genai.Client(api_key=api_key)
     prompt = f"""
@@ -110,7 +105,7 @@ Texto para analisar:
     }
 
 st.title("💬 Análise de Sentimento & Feedbacks de Clientes")
-st.caption(f"Base ativa: **{os.getenv('SQL_DATABASE')}** • Analise mensagens ou ficheiros `.txt` do WhatsApp e guarde no SQL Server")
+st.caption("Base ativa: **Supabase (PostgreSQL)** • Analise mensagens ou ficheiros `.txt` do WhatsApp e guarde na nuvem")
 
 if "resultado_sentimento" not in st.session_state:
     st.session_state.resultado_sentimento = None
@@ -190,11 +185,11 @@ with aba_analisar:
                         sentimento=res["sentimento"],
                         pontuacao=res["pontuacao"]
                     )
-                    st.success("Feedback guardado com sucesso na tabela **FeedbacksClientes**!")
+                    st.success("Feedback guardado com sucesso na tabela **feedbacksclientes**!")
                     st.session_state.resultado_sentimento = None
                     st.rerun()
             except Exception as e:
-                st.error(f"Erro ao ligar à base de dados (já criaste a tabela FeedbacksClientes no SSMS?): {e}")
+                st.error(f"Erro ao ligar à base de dados: {e}")
 
 with aba_historico:
     try:
