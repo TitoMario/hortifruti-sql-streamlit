@@ -1,7 +1,7 @@
 import os
 from datetime import date
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -13,17 +13,11 @@ st.set_page_config(
     layout="wide"
 )
 
-def obter_string_conexao() -> str:
-    uid = os.getenv("SQL_WRITE_UID") or os.getenv("SQL_UID")
-    pwd = os.getenv("SQL_WRITE_PWD") or os.getenv("SQL_PWD")
-    return (
-        f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-        f"SERVER={os.getenv('SQL_SERVER')};"
-        f"DATABASE={os.getenv('SQL_DATABASE')};"
-        f"UID={uid};"
-        f"PWD={{{pwd}}};"
-        "TrustServerCertificate=yes;"
-    )
+def obter_conexao():
+    database_url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
+    return psycopg2.connect(database_url)
 
 def formatar_kz(valor: float) -> str:
     if pd.isna(valor):
@@ -33,31 +27,31 @@ def formatar_kz(valor: float) -> str:
 def carregar_entregas(data_filtro: date | None, filtro_entrega: str, filtro_pagamento: str) -> pd.DataFrame:
     query = """
         SELECT
-            v.id AS Venda_ID,
-            v.data_venda AS Data,
-            c.nome AS Cliente,
-            c.telefone AS Telefone,
-            COALESCE(NULLIF(v.zona_entrega, ''), c.endereco, 'Não definida') AS Zona,
-            COALESCE(SUM(iv.total), 0) AS Subtotal_Produtos,
-            v.taxa_entrega AS Taxa_Entrega,
-            COALESCE(SUM(iv.total), 0) + v.taxa_entrega AS Total_Geral,
-            v.status_pagamento AS Status_Pagamento,
-            COALESCE(v.metodo_pagamento, '-') AS Metodo_Pagamento,
-            v.status_entrega AS Status_Entrega
-        FROM dbo.Vendas v
-        INNER JOIN dbo.Clientes c ON c.id = v.cliente_id
-        LEFT JOIN dbo.ItensVenda iv ON iv.venda_id = v.id
+            v.id AS "Venda_ID",
+            v.data_venda AS "Data",
+            c.nome AS "Cliente",
+            c.telefone AS "Telefone",
+            COALESCE(NULLIF(v.zona_entrega, ''), c.endereco, 'Não definida') AS "Zona",
+            COALESCE(SUM(iv.total), 0) AS "Subtotal_Produtos",
+            v.taxa_entrega AS "Taxa_Entrega",
+            COALESCE(SUM(iv.total), 0) + v.taxa_entrega AS "Total_Geral",
+            v.status_pagamento AS "Status_Pagamento",
+            COALESCE(v.metodo_pagamento, '-') AS "Metodo_Pagamento",
+            v.status_entrega AS "Status_Entrega"
+        FROM vendas v
+        INNER JOIN clientes c ON c.id = v.cliente_id
+        LEFT JOIN itensvenda iv ON iv.venda_id = v.id
         WHERE 1=1
     """
     params = []
     if data_filtro is not None:
-        query += " AND CAST(v.data_venda AS date) = ?"
+        query += " AND v.data_venda::date = %s"
         params.append(data_filtro)
     if filtro_entrega != "Todos":
-        query += " AND v.status_entrega = ?"
+        query += " AND v.status_entrega = %s"
         params.append(filtro_entrega)
     if filtro_pagamento != "Todos":
-        query += " AND v.status_pagamento = ?"
+        query += " AND v.status_pagamento = %s"
         params.append(filtro_pagamento)
 
     query += """
@@ -65,30 +59,30 @@ def carregar_entregas(data_filtro: date | None, filtro_entrega: str, filtro_paga
             v.id, v.data_venda, c.nome, c.telefone,
             v.zona_entrega, c.endereco, v.taxa_entrega,
             v.status_pagamento, v.metodo_pagamento, v.status_entrega
-        ORDER BY Zona ASC, v.id DESC
+        ORDER BY "Zona" ASC, v.id DESC
     """
-    with pyodbc.connect(obter_string_conexao()) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(query, conn, params=params)
 
 def atualizar_venda(venda_id: int, status_pagamento: str, metodo_pagamento: str, status_entrega: str, taxa_entrega: float, zona_entrega: str):
-    with pyodbc.connect(obter_string_conexao()) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            UPDATE dbo.Vendas
-            SET status_pagamento = ?,
-                metodo_pagamento = ?,
-                status_entrega   = ?,
-                taxa_entrega     = ?,
-                zona_entrega     = ?
-            WHERE id = ?
-            """,
-            (status_pagamento, metodo_pagamento, status_entrega, taxa_entrega, zona_entrega.strip(), venda_id)
-        )
+    with obter_conexao() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE vendas
+                SET status_pagamento = %s,
+                    metodo_pagamento = %s,
+                    status_entrega   = %s,
+                    taxa_entrega     = %s,
+                    zona_entrega     = %s
+                WHERE id = %s
+                """,
+                (status_pagamento, metodo_pagamento, status_entrega, taxa_entrega, zona_entrega.strip(), venda_id)
+            )
         conn.commit()
 
 st.title("🚚 Gestão de Entregas e Pagamentos")
-st.caption(f"Base ativa: **{os.getenv('SQL_DATABASE')}** • Organização de rotas por zona em Luanda")
+st.caption("Base ativa: **Supabase (PostgreSQL)** • Organização de rotas por zona em Luanda")
 
 with st.sidebar:
     st.header("Filtros")
@@ -100,7 +94,7 @@ with st.sidebar:
 try:
     df = carregar_entregas(data_selecionada, filtro_entrega, filtro_pagamento)
 except Exception as e:
-    st.error(f"Erro ao carregar entregas (já executaste o ALTER TABLE no SSMS?): {e}")
+    st.error(f"Erro ao carregar entregas: {e}")
     st.stop()
 
 # --- KPIs rápidos ---
