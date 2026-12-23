@@ -1,7 +1,7 @@
 import os
 from datetime import date
 import pandas as pd
-import pyodbc
+import psycopg2
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -13,17 +13,11 @@ st.set_page_config(
     layout="wide"
 )
 
-def obter_string_conexao() -> str:
-    uid = os.getenv("SQL_WRITE_UID") or os.getenv("SQL_UID")
-    pwd = os.getenv("SQL_WRITE_PWD") or os.getenv("SQL_PWD")
-    return (
-        f"DRIVER={{{os.getenv('SQL_DRIVER')}}};"
-        f"SERVER={os.getenv('SQL_SERVER')};"
-        f"DATABASE={os.getenv('SQL_DATABASE')};"
-        f"UID={uid};"
-        f"PWD={{{pwd}}};"
-        "TrustServerCertificate=yes;"
-    )
+def obter_conexao():
+    database_url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
+    return psycopg2.connect(database_url)
 
 def formatar_kz(valor: float) -> str:
     if pd.isna(valor):
@@ -31,74 +25,74 @@ def formatar_kz(valor: float) -> str:
     return f"{float(valor):,.2f} Kz".replace(",", "X").replace(".", ",").replace("X", ".")
 
 def carregar_produtos() -> pd.DataFrame:
-    with pyodbc.connect(obter_string_conexao()) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(
             """
             SELECT id, nome, categoria, preco_atual, stock_atual, stock_minimo
-            FROM dbo.Produtos
+            FROM produtos
             ORDER BY nome
             """,
             conn
         )
 
 def carregar_movimentacoes() -> pd.DataFrame:
-    with pyodbc.connect(obter_string_conexao()) as conn:
+    with obter_conexao() as conn:
         return pd.read_sql(
             """
             SELECT
-                m.id AS ID,
-                m.data_movimento AS Data,
-                p.nome AS Produto,
-                m.tipo AS Tipo,
-                m.quantidade AS Qtd,
-                (m.quantidade * p.preco_atual) AS Valor_Estimado_Kz,
-                COALESCE(m.motivo, '-') AS Motivo
-            FROM dbo.MovimentacoesStock m
-            INNER JOIN dbo.Produtos p ON p.id = m.produto_id
+                m.id AS "ID",
+                m.data_movimento AS "Data",
+                p.nome AS "Produto",
+                m.tipo AS "Tipo",
+                m.quantidade AS "Qtd",
+                (m.quantidade * p.preco_atual) AS "Valor_Estimado_Kz",
+                COALESCE(m.motivo, '-') AS "Motivo"
+            FROM movimentacoesstock m
+            INNER JOIN produtos p ON p.id = m.produto_id
             ORDER BY m.data_movimento DESC, m.id DESC
             """,
             conn
         )
 
 def registar_movimentacao(produto_id: int, tipo: str, quantidade: int, motivo: str, data_mov: date):
-    with pyodbc.connect(obter_string_conexao()) as conn:
-        cursor = conn.cursor()
+    with obter_conexao() as conn:
         try:
-            if tipo == "Entrada":
-                cursor.execute(
-                    "UPDATE dbo.Produtos SET stock_atual = stock_atual + ? WHERE id = ?",
-                    (quantidade, produto_id)
-                )
-            else:
-                cursor.execute("SELECT stock_atual FROM dbo.Produtos WHERE id = ?", (produto_id,))
-                stock_disp = int(cursor.fetchone()[0])
-                if quantidade > stock_disp:
-                    raise ValueError(f"Stock insuficiente! Disponível atualmente: {stock_disp}.")
-                cursor.execute(
-                    "UPDATE dbo.Produtos SET stock_atual = stock_atual - ? WHERE id = ?",
-                    (quantidade, produto_id)
-                )
+            with conn.cursor() as cursor:
+                if tipo == "Entrada":
+                    cursor.execute(
+                        "UPDATE produtos SET stock_atual = stock_atual + %s WHERE id = %s",
+                        (quantidade, produto_id)
+                    )
+                else:
+                    cursor.execute("SELECT stock_atual FROM produtos WHERE id = %s", (produto_id,))
+                    stock_disp = int(cursor.fetchone()[0])
+                    if quantidade > stock_disp:
+                        raise ValueError(f"Stock insuficiente! Disponível atualmente: {stock_disp}.")
+                    cursor.execute(
+                        "UPDATE produtos SET stock_atual = stock_atual - %s WHERE id = %s",
+                        (quantidade, produto_id)
+                    )
 
-            cursor.execute(
-                """
-                INSERT INTO dbo.MovimentacoesStock (produto_id, tipo, quantidade, motivo, data_movimento)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (produto_id, tipo, quantidade, motivo.strip() or None, data_mov)
-            )
+                cursor.execute(
+                    """
+                    INSERT INTO movimentacoesstock (produto_id, tipo, quantidade, motivo, data_movimento)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (produto_id, tipo, quantidade, motivo.strip() or None, data_mov)
+                )
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
 st.title("📦 Controlo de Stock e Quebras")
-st.caption(f"Base ativa: **{os.getenv('SQL_DATABASE')}** • Entradas, saídas e registo de perdas em Kz")
+st.caption("Base ativa: **Supabase (PostgreSQL)** • Entradas, saídas e registo de perdas em Kz")
 
 try:
     df_prod = carregar_produtos()
     df_mov = carregar_movimentacoes()
 except Exception as e:
-    st.error(f"Erro ao ligar à base de dados (já executaste o script SQL de Stock no SSMS?): {e}")
+    st.error(f"Erro ao ligar à base de dados: {e}")
     st.stop()
 
 # --- KPIs de Stock ---
@@ -123,7 +117,7 @@ aba_atual, aba_registar, aba_historico = st.tabs([
 
 with aba_atual:
     if df_prod.empty:
-        st.info("Nenhum produto encontrado na tabela Produtos.")
+        st.info("Nenhum produto encontrado na tabela produtos.")
     else:
         df_show = df_prod.copy()
         df_show["Estado"] = df_show.apply(
@@ -149,31 +143,4 @@ with aba_registar:
                 prod_label = st.selectbox("Produto:", list(opcoes_prod.keys()))
                 tipo_mov = st.selectbox("Tipo de Movimentação:", ["Entrada", "Quebra", "Saída"])
                 quantidade = st.number_input("Quantidade:", min_value=1, value=1, step=1)
-            with col_b:
-                data_mov = st.date_input("Data:", value=date.today())
-                motivo = st.text_input(
-                    "Motivo / Observação:",
-                    placeholder="Ex: Compra de 2 caixas no mercado / Produto deteriorado"
-                )
-
-            if st.form_submit_button("💾 Registar Movimentação", type="primary"):
-                try:
-                    registar_movimentacao(
-                        produto_id=opcoes_prod[prod_label],
-                        tipo=tipo_mov,
-                        quantidade=int(quantidade),
-                        motivo=motivo,
-                        data_mov=data_mov
-                    )
-                    st.success(f"**{tipo_mov}** de **{quantidade}** unidade(s) registada com sucesso!")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Erro ao registar: {e}")
-
-with aba_historico:
-    if df_mov.empty:
-        st.info("Ainda não existem movimentações registadas.")
-    else:
-        df_hist = df_mov.copy()
-        df_hist["Valor_Estimado_Kz"] = df_hist["Valor_Estimado_Kz"].apply(formatar_kz)
-        st.dataframe(df_hist, use_container_width=True, hide_index=True)
+            with
