@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+
 # Carrega as variáveis do arquivo .env
 load_dotenv(override=True)
 
@@ -169,7 +170,8 @@ with st.sidebar:
 
 # Inicializa o chat Gemini com o contexto exato da base hortifruti
 if "chat" not in st.session_state:
-    client = genai.Client()
+    api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
+    client = genai.Client(api_key=api_key)
     st.session_state.chat = client.chats.create(
         model="gemini-3.5-flash-lite",
         config=types.GenerateContentConfig(
