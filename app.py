@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-
 # Carrega as variáveis do arquivo .env
 load_dotenv(override=True)
 
@@ -19,7 +18,9 @@ st.set_page_config(
 )
 
 def get_connection():
-    url = os.getenv("DATABASE_URL") or st.secrets["DATABASE_URL"]
+    url = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL")
+    if not url:
+        raise ValueError("DATABASE_URL não encontrada no .env nem nos Segredos do Streamlit Cloud.")
     return psycopg2.connect(url)
 
 def gerar_excel_bytes(df: pd.DataFrame) -> bytes:
@@ -83,7 +84,7 @@ def renderizar_dados(df: pd.DataFrame, chave_unica: str):
 
 # Ferramentas do Assistente
 def consultar_banco(sql_query: str) -> str:
-    """Executa uma consulta SELECT no banco SQL Server."""
+    """Executa uma consulta SELECT no banco PostgreSQL (Supabase)."""
     query_limpa = sql_query.strip()
     query_upper = query_limpa.upper()
 
@@ -111,7 +112,7 @@ def consultar_banco(sql_query: str) -> str:
         # Guarda o DataFrame da última consulta para exibir tabela/gráfico/Excel
         if resultados:
             df = pd.DataFrame(resultados)
-            # Converte colunas Decimal do SQL Server para float (necessário para gráficos)
+            # Converte colunas Decimal do PostgreSQL para float (necessário para gráficos)
             for col in df.columns:
                 if df[col].dtype == "object":
                     try:
@@ -122,17 +123,18 @@ def consultar_banco(sql_query: str) -> str:
 
         return str(resultados)
     except Exception as e:
-        return f"Erro ao consultar o SQL Server: {str(e)}"
+        return f"Erro ao consultar o PostgreSQL: {str(e)}"
 
 def listar_tabelas_e_colunas() -> str:
-    """Lista todas as tabelas e colunas disponíveis no banco de dados atual."""
+    """Lista todas as tabelas e colunas disponíveis no schema public do PostgreSQL."""
     try:
         conexao = get_connection()
         cursor = conexao.cursor()
         query = """
-            SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
-            FROM INFORMATION_SCHEMA.COLUMNS
-            ORDER BY TABLE_NAME, ORDINAL_POSITION;
+            SELECT table_name, column_name, data_type
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+            ORDER BY table_name, ordinal_position;
         """
         cursor.execute(query)
         estrutura = {}
@@ -146,7 +148,7 @@ def listar_tabelas_e_colunas() -> str:
 
 # Interface Principal
 st.title("🥬 Assistente SQL Inteligente — Hortifrúti")
-st.caption(f"Conectado à base **{os.getenv('SQL_DATABASE')}** (modo apenas leitura • valores em Kz)")
+st.caption("Conectado à base **Supabase (PostgreSQL)** (modo apenas leitura • valores em Kz)")
 
 with st.sidebar:
     st.header("Controles")
@@ -163,7 +165,7 @@ with st.sidebar:
     st.markdown("- *Qual é o faturamento por categoria de produto?*")
     st.markdown("- *Quais clientes ainda não fizeram nenhuma compra?*")
 
-# Inicializa o chat Gemini com o contexto exato da base hortifruti
+# Inicializa o chat Gemini com o contexto exato da base PostgreSQL (Supabase)
 if "chat" not in st.session_state:
     api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
     client = genai.Client(api_key=api_key)
@@ -172,17 +174,20 @@ if "chat" not in st.session_state:
         config=types.GenerateContentConfig(
             tools=[listar_tabelas_e_colunas, consultar_banco],
             system_instruction=(
-                "Você é um assistente de banco de dados SQL Server especializado na análise de vendas da base 'hortifruti'. "
-                "Esquema principal:\n"
-                "- dbo.Clientes (id, nome, telefone, endereco, genero ['M' ou 'F'])\n"
-                "- dbo.Produtos (id, nome, categoria, preco_atual)\n"
-                "- dbo.Vendas (id, cliente_id -> Clientes.id, data_venda)\n"
-                "- dbo.ItensVenda (id, venda_id -> Vendas.id, produto_id -> Produtos.id, quantidade, preco_unitario, total)\n"
+                "Você é um assistente de banco de dados PostgreSQL (Supabase) especializado na análise de vendas da base 'hortifruti'. "
+                "Esquema principal (schema public, nomes em minúsculas, SEM prefixo dbo.):\n"
+                "- clientes (id, nome, telefone, endereco, genero ['M' ou 'F'])\n"
+                "- produtos (id, nome, categoria, preco_atual, stock_atual, stock_minimo, unidade, custo_unitario)\n"
+                "- vendas (id, cliente_id -> clientes.id, data_venda, status_pagamento, metodo_pagamento, status_entrega, taxa_entrega, zona_entrega)\n"
+                "- itensvenda (id, venda_id -> vendas.id, produto_id -> produtos.id, quantidade, preco_unitario, total, custo_unitario)\n"
+                "- movimentacoesstock (id, produto_id -> produtos.id, tipo, quantidade, motivo, data_movimento)\n"
+                "- feedbacksclientes (id, cliente_id -> clientes.id, origem, mensagem, sentimento, pontuacao, data_registo)\n"
                 "Regras:\n"
-                "1. Se tiver qualquer dúvida sobre colunas ou novas tabelas, chame listar_tabelas_e_colunas primeiro.\n"
-                "2. Para faturamento histórico, use ItensVenda.total (ou quantidade * preco_unitario) e faça INNER JOIN ou LEFT JOIN corretos entre as tabelas.\n"
-                "3. Gere apenas comandos SELECT.\n"
-                "4. Todos os valores monetários estão em Kwanzas (Kz / AOA); nunca use Real (R$)."
+                "1. Use apenas sintaxe PostgreSQL (ex.: LIMIT 5 em vez de TOP 5; EXTRACT(MONTH FROM data) em vez de MONTH(); CURRENT_DATE em vez de GETDATE()).\n"
+                "2. Se tiver qualquer dúvida sobre colunas ou tabelas, chame listar_tabelas_e_colunas primeiro.\n"
+                "3. Para faturamento histórico, use itensvenda.total (ou quantidade * preco_unitario) e faça INNER JOIN ou LEFT JOIN corretos entre as tabelas.\n"
+                "4. Gere apenas comandos SELECT.\n"
+                "5. Todos os valores monetários estão em Kwanzas (Kz / AOA); nunca use Real (R$)."
             )
         )
     )
