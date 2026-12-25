@@ -77,7 +77,7 @@ A aplicação utiliza uma base de dados relacional no Supabase (PostgreSQL) com 
 ## Documentação Completa
 
 Podes consultar a documentação técnica detalhada aqui:
-[Documentação Técnica (PDF)](documentacao_plataforma_hortifruti.pdf)
+[Documentação Técnica (PDF)](Documentação%20Técnica%20-%20Plataforma%20de%20Gestão%20do%20Hortifrúti.pdf)
 
 ---
 
